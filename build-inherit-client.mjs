@@ -21,7 +21,12 @@ import { fileURLToPath } from 'node:url'
 const here = (p) => fileURLToPath(new URL(p, import.meta.url))
 
 const base = readFileSync(here('./build/client.retrace.bundle.js'), 'utf8')
-const part = readFileSync(here('./build/inherit-client.part.js'), 'utf8')
+const partSource = readFileSync(here('./build/inherit-client.part.js'), 'utf8')
+const hostSource = readFileSync(here('./lib/inherit.js'), 'utf8')
+const buildMatch = hostSource.match(/const BUILD = '(inherit-\d+)'/)
+if (!buildMatch) throw new Error('宿主里没有合法的 BUILD 构建号')
+const part = partSource.replace("var BUILD = '__INHERIT_BUILD__'", `var BUILD = '${buildMatch[1]}'`)
+if (part === partSource) throw new Error('客户端 BUILD 占位符没被替换')
 
 /** bundle 里非 ASCII 字符是 \uXXXX 转义形式，按同样规则转一遍再去找。 */
 const esc = (text) => text.split('').map((ch) => {
@@ -217,22 +222,89 @@ const PATCHES = [
     from: 'mountSlot("settings.general.item",',
     to: 'void("settings.general.item",',
   },
+  {
+    // 关闭守卫（客户端半边）：面板删掉之后这道门没有开关了，但 apply 里还会
+    // installCloseGuard 起来周期性地轮询 runningState——宿主那条路由也拆了。
+    // 直接把安装调用换成空实现：不轮询、不挂 beforeunload、不再有任何请求。
+    label: '关闭守卫不再安装（客户端）',
+    from: 'disposeCloseGuard=installCloseGuard(t)',
+    to: 'disposeCloseGuard=(()=>()=>{})',
+  },
+  {
+    // 上游另有一条桌面关闭守卫，藏在 createGuardStore 里：即使 installCloseGuard
+    // 不跑，它也能经别的入口武装并轮询已经拆掉的 runningState。函数体开头直接返回，
+    // 第二套门也不会再装计时器、beforeunload 或 HTTP 请求。
+    label: '桌面关闭守卫不再安装（第二套）',
+    from: 'function installDesktopGate({win,doc,store,page=pageEnvironment,enabled=gateEnabled,report=reportGateEvent,timers={}}={}){',
+    to: 'function installDesktopGate({win,doc,store,page=pageEnvironment,enabled=gateEnabled,report=reportGateEvent,timers={}}={}){return()=>{};',
+  },
 ]
+
+const CHECK_ONLY = process.argv.includes('--check')
+const report = []
+const missed = []
 
 for (const patch of PATCHES) {
   const from = esc(patch.from)
   const to = esc(patch.to)
   const hits = out.split(from).length - 1
+  report.push({ label: patch.label, hits, need: patch.all === true ? '>=1' : '1' })
   if (patch.all === true) {
-    if (hits < 1) throw new Error(`${patch.label}：一处都没命中`)
-    out = out.split(from).join(to)
+    if (hits < 1) { missed.push(`${patch.label}：一处都没命中`); continue }
+  } else if (hits !== 1) {
+    missed.push(`${patch.label}：应当唯一命中，实际 ${hits} 处`)
     continue
   }
-  if (hits !== 1) throw new Error(`${patch.label}：应当唯一命中，实际 ${hits} 处`)
-  out = out.replace(from, to)
+  if (!CHECK_ONLY) out = patch.all === true ? out.split(from).join(to) : out.replace(from, to)
 }
 
-// ③ 在工厂收尾之前插入我们的挂载代码
+// 逐条体检表：上游升级后哪条断了，一眼能看见（--check 只打印、不写文件）
+const width = report.reduce((n, r) => Math.max(n, r.label.length), 0)
+console.log(`\n补丁命中情况（共 ${report.length} 条${CHECK_ONLY ? '，只检查不写文件' : ''}）：`)
+for (const r of report) {
+  const ok = r.need === '>=1' ? r.hits >= 1 : r.hits === 1
+  console.log(`  ${ok ? 'ok  ' : 'FAIL'}  ${r.label.padEnd(width)}  命中 ${r.hits}`)
+}
+
+if (missed.length > 0) {
+  console.error(`\n有 ${missed.length} 条补丁没命中：`)
+  for (const m of missed) console.error(`  · ${m}`)
+  if (CHECK_ONLY) process.exit(1)
+  throw new Error('补丁没命中，拒绝生成（上游 bundle 结构可能变了）')
+}
+if (CHECK_ONLY) {
+  console.log('\n全部命中，可以构建。')
+  process.exit(0)
+}
+
+// ③ 剪掉用不到的词条：界面删了那么多块，词表里对应的键（options. / timeline. /
+//    view. / restore. / ……）再也没人 t() 过一次，留着纯占体积——中文值还是 \uXXXX
+//    转义，一个汉字六个字节。判据很硬：这个键在整份 bundle 里出现次数 ≤ 2（中英两份
+//    词典各一次），就说明没有任何地方引用它，删。
+const I18N_PREFIXES = ['options', 'view', 'timeline', 'restore', 'checkpoint', 'quiet', 'what', 'tree', 'title', 'host', 'panel', 'badge']
+function pruneUnusedI18n(text) {
+  const keys = new Set()
+  const keyRe = new RegExp('"((?:' + I18N_PREFIXES.join('|') + ')\\.[A-Za-z0-9_.]+)":', 'g')
+  for (const m of text.matchAll(keyRe)) keys.add(m[1])
+  let removed = 0
+  let saved = 0
+  for (const key of keys) {
+    const literal = '"' + key + '"'
+    if (text.split(literal).length - 1 > 2) continue
+    const valueRe = new RegExp(
+      '"' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '":(?:"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'),?',
+      'g',
+    )
+    const before = text.length
+    text = text.replace(valueRe, '')
+    if (text.length !== before) { removed += 1; saved += before - text.length }
+  }
+  return { text, removed, saved }
+}
+const pruned = pruneUnusedI18n(out)
+out = pruned.text
+
+// ④ 在工厂收尾之前插入我们的挂载代码
 const ANCHOR = '\n\t\tObject.defineProperty(module.exports, Symbol.toStringTag, { value: "Module" });'
 const anchorHits = out.split(ANCHOR).length - 1
 if (anchorHits !== 1) throw new Error(`工厂收尾锚点应当唯一，实际 ${anchorHits} 个`)
@@ -245,4 +317,4 @@ out = out.replace(
 )
 
 writeFileSync(here('./lib/client.bundle.js'), out)
-console.log(`client.bundle.js 生成完毕：${out.length} 字节（原 ${base.length}，注入 ${part.length}，界面删减 ${PATCHES.length} 处）`)
+console.log(`client.bundle.js 生成完毕：${out.length} 字节（原 ${base.length}，注入 ${part.length}，界面删减 ${PATCHES.length} 处，词表删 ${pruned.removed} 条省 ${pruned.saved} 字节）`)

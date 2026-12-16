@@ -12,7 +12,8 @@
  * ═══════════════════════════════════════════════════════════════════════ */
 ;(function () {
   var API = '/dsh-inherit-compression/api'
-  var BUILD = 'inherit-33'
+  // 构建脚本会从 lib/inherit.js 读出真实构建号再替换，禁止手写版本。
+  var BUILD = '__INHERIT_BUILD__'
 
   function report(phase, err) {
     try {
@@ -37,8 +38,13 @@
     var subs = new Set()
     var view = { ok: false, roots: {} }
     var timer = null
+    var disposed = false
+    var pollSeq = 0
+    var pollController = null
     // 当前会话 id（消息上的按钮顺手记下）：跳锚点按钮拿不到 props 时用它兜底。
     var lastSessionId = ''
+    // 手动压缩开始的时间戳：宿主说"没在忙"可本地还以为在忙时，用它判断该不该解锁。
+    var busySince = 0
 
     function notify() {
       subs.forEach(function (fn) { try { fn() } catch (e) { /* 单个订阅崩了不影响别人 */ } })
@@ -49,28 +55,65 @@
       return function () { try { subs.delete(fn) } catch (e) { /* 忽略 */ } }
     }
 
-    function getJson(path) {
-      return fetch(API + path, { headers: { 'cache-control': 'no-store' } }).then(function (r) { return r.json() })
+    function getJson(path, signal) {
+      return fetch(API + path, { headers: { 'cache-control': 'no-store' }, signal: signal }).then(function (r) { return r.json() })
     }
 
-    function post(path, body) {
+    /**
+     * POST 到宿主。
+     *
+     * 必须带超时：手动压缩要把上百万字的上下文切成好几段、每段调一次模型，
+     * 整趟可能跑三五分钟。这期间宿主一旦重载（改代码、重启插件），那条 HTTP
+     * 请求就会悬着不返回，界面会永远停在"压缩中"。超时到点就当成失败解开按钮，
+     * 让它还能再点一次，总比锁死强。
+     */
+    function post(path, body, timeoutMs) {
+      var limit = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 600000
+      var controller = typeof AbortController === 'function' ? new AbortController() : null
+      var timer = setTimeout(function () {
+        try { if (controller) controller.abort() } catch (e) { /* 忽略 */ }
+      }, limit)
       return fetch(API + path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body || {}),
+        signal: controller ? controller.signal : undefined,
       }).then(function (r) {
         return r.json().catch(function () { return { ok: false, error: '响应不是 JSON' } })
+      }).catch(function (e) {
+        var aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))
+        if (aborted) return { ok: false, error: '等了太久没等到宿主回话（可能重载或卡住了），已经放开按钮，可以再点一次' }
+        throw e
+      }).then(function (out) {
+        clearTimeout(timer)
+        return out
+      }, function (e) {
+        clearTimeout(timer)
+        throw e
       })
     }
 
     function refresh() {
-      return getJson('/state').then(function (j) {
+      // 只让宿主细算当前会话；其它会话的 id 清单和 token 计量等切过去再取。
+      var focus = lastSessionId
+      var query = focus ? '?sessionId=' + encodeURIComponent(focus) : ''
+      var seq = ++pollSeq
+      // 同一页面最多一张状态请求在途；手动 refresh 也会取消上一张，避免慢响应叠着排队。
+      try { if (pollController) pollController.abort() } catch (e) { /* 忽略 */ }
+      pollController = typeof AbortController === 'function' ? new AbortController() : null
+      var controller = pollController
+      return getJson('/state' + query, controller ? controller.signal : undefined).then(function (j) {
+        // 旧会话、旧序号、已卸载的响应都不得覆盖新状态或重新弹窗。
+        if (disposed || seq !== pollSeq || focus !== lastSessionId) return null
         var changed = JSON.stringify(j) !== JSON.stringify(view)
         view = j
         if (changed) notify()
-        watchCompressHint(j)
+        try { syncFallback(j) } catch (e) { report('fallback', e) }
         return j
-      }).catch(function () { /* 宿主没起来就安静等着 */ })
+      }).catch(function () { return null }).then(function (out) {
+        if (pollController === controller) pollController = null
+        return out
+      })
     }
 
     function startPoll() {
@@ -79,6 +122,175 @@
         refresh()
         timer = setInterval(refresh, 3000)
       } catch (e) { report('poll', e) }
+    }
+
+    /* ═══ 压缩失败 → 问要不要退回官方 /compact ═══
+     * 用原生 DOM 挂一层遮罩，不走槽位也不走 React 树：
+     * 输入框那层容器有可能带 overflow/transform，弹窗会被裁；直接挂 body 最稳。
+     * 代价是要自己管清理，所以 apply 的 effect 收尾里会调 closeFallback()。
+     */
+    var FALLBACK_CSS_ID = 'dsh-inherit-fallback-css'
+    var FALLBACK_OVERLAY_ID = 'dsh-inherit-fallback'
+    var fallbackKey = ''
+    var fallbackBusy = false
+    var fallbackGeneration = 0
+
+    function ensureFallbackCss() {
+      try {
+        if (typeof document === 'undefined' || !document.head) return
+        if (document.querySelector('style[data-plugin-css="' + FALLBACK_CSS_ID + '"]')) return
+        var tag = document.createElement('style')
+        tag.dataset.pluginCss = FALLBACK_CSS_ID
+        tag.textContent = [
+          '#' + FALLBACK_OVERLAY_ID + '{position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.45);padding:24px;box-sizing:border-box}',
+          '#' + FALLBACK_OVERLAY_ID + ' .dif-card{width:min(440px,100%);box-sizing:border-box;background:var(--dsw-alias-bg-elevated,#242424);color:var(--dsw-alias-text-primary,#e8e8e8);border-radius:14px;padding:22px 24px 18px;box-shadow:0 18px 48px rgba(0,0,0,0.42);font:13px/20px -apple-system,system-ui,"Segoe UI",sans-serif}',
+          '#' + FALLBACK_OVERLAY_ID + ' .dif-title{font-size:15px;line-height:22px;font-weight:600;margin:0 0 10px}',
+          '#' + FALLBACK_OVERLAY_ID + ' .dif-body{margin:0 0 10px;white-space:pre-wrap;word-break:break-word}',
+          '#' + FALLBACK_OVERLAY_ID + ' .dif-note{margin:0;font-size:12px;line-height:18px;color:#e0a33d;white-space:pre-wrap;word-break:break-word}',
+          '#' + FALLBACK_OVERLAY_ID + ' .dif-err{margin:8px 0 0;font-size:12px;line-height:18px;color:#e06c75;white-space:pre-wrap;word-break:break-word}',
+          '#' + FALLBACK_OVERLAY_ID + ' .dif-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}',
+          '#' + FALLBACK_OVERLAY_ID + ' button{font:inherit;font-size:13px;padding:7px 18px;border-radius:9px;border:1px solid var(--dsw-alias-border,rgba(127,127,127,0.3));background:transparent;color:inherit;cursor:pointer}',
+          '#' + FALLBACK_OVERLAY_ID + ' button[data-primary="1"]{border-color:transparent;background:var(--dsw-alias-accent,#4d6bfe);color:#fff}',
+          '#' + FALLBACK_OVERLAY_ID + ' button[disabled]{opacity:0.55;cursor:default}',
+        ].join('')
+        document.head.appendChild(tag)
+      } catch (e) { /* 样式挂不上也继续，弹窗照样能用，只是朴素一点 */ }
+    }
+
+    function closeFallback() {
+      try {
+        var node = typeof document !== 'undefined' && document.getElementById ? document.getElementById(FALLBACK_OVERLAY_ID) : null
+        if (node) node.remove()
+      } catch (e) { /* 忽略 */ }
+      fallbackKey = ''
+      fallbackBusy = false
+      fallbackGeneration += 1
+    }
+
+    /** 优先当前会话，其次任意一条还在报错的会话。 */
+    /** 只看当前会话：宿主已经按 sessionId 只细算这一条，别的会话的牌不会传过来。 */
+    function offerOf(current) {
+      var roots = current && current.roots ? current.roots : {}
+      var sid = lastSessionId
+      if (!sid) return null
+      var root = roots[sid]
+      if (root && root.fallback) return { sessionId: sid, offer: root.fallback }
+      return null
+    }
+
+    function renderFallback(hit) {
+      if (typeof document === 'undefined' || !document.body) return
+      var sid = hit.sessionId
+      var offer = hit.offer
+      var key = sid + '|' + String(offer.at || 0)
+      if (fallbackKey === key) return
+      closeFallback()
+      fallbackKey = key
+      var generation = fallbackGeneration
+      ensureFallbackCss()
+
+      var doc = document
+      var overlay = doc.createElement('div')
+      overlay.id = FALLBACK_OVERLAY_ID
+
+      var card = doc.createElement('div')
+      card.className = 'dif-card'
+
+      var title = doc.createElement('div')
+      title.className = 'dif-title'
+      title.textContent = '调用模型压缩失败'
+      card.appendChild(title)
+
+      var body = doc.createElement('div')
+      body.className = 'dif-body'
+      body.textContent = '是否退回到官方 /compact 压缩？（锚点人设可能会改变）'
+      card.appendChild(body)
+
+      if (offer.official !== true) {
+        var note = doc.createElement('div')
+        note.className = 'dif-note'
+        note.textContent = '这个进程没有装配官方压缩服务，点确定也压不了；取消就是跳过本轮。'
+        card.appendChild(note)
+      }
+
+      var detail = doc.createElement('div')
+      detail.className = 'dif-err'
+      detail.textContent = '失败原因：' + String(offer.message || '未知')
+      card.appendChild(detail)
+
+      var actions = doc.createElement('div')
+      actions.className = 'dif-actions'
+
+      var cancel = doc.createElement('button')
+      cancel.type = 'button'
+      cancel.textContent = '取消'
+      cancel.onclick = function () {
+        if (fallbackBusy) return
+        fallbackBusy = true
+        post('/fallback', { sessionId: sid, action: 'cancel' }, 30000).then(function (out) {
+          if (disposed || generation !== fallbackGeneration) return
+          if (!out || out.ok !== true) {
+            fallbackBusy = false
+            detail.textContent = '取消失败：' + String((out && out.error) || '宿主没有接受这次操作')
+            return
+          }
+          closeFallback()
+          return refresh()
+        }).catch(function (e) {
+          if (disposed || generation !== fallbackGeneration) return
+          fallbackBusy = false
+          detail.textContent = '取消失败：' + String((e && e.message) || e)
+        })
+      }
+
+      var confirm = doc.createElement('button')
+      confirm.type = 'button'
+      confirm.dataset.primary = '1'
+      confirm.textContent = '确定'
+      if (offer.official !== true) confirm.disabled = true
+      confirm.onclick = function () {
+        if (fallbackBusy) return
+        fallbackBusy = true
+        confirm.disabled = true
+        cancel.disabled = true
+        confirm.textContent = '压缩中…'
+        post('/fallback', { sessionId: sid, action: 'confirm' }, 900000).then(function (out) {
+          if (disposed || generation !== fallbackGeneration) return
+          fallbackBusy = false
+          if (out && out.ok === true) {
+            closeFallback()
+            refresh()
+            return
+          }
+          confirm.textContent = '确定'
+          confirm.disabled = false
+          cancel.disabled = false
+          detail.textContent = '官方压缩也失败了：' + String((out && out.error) || '未知原因')
+        }).catch(function (e) {
+          if (disposed || generation !== fallbackGeneration) return
+          fallbackBusy = false
+          confirm.textContent = '确定'
+          confirm.disabled = false
+          cancel.disabled = false
+          detail.textContent = '请求失败：' + String((e && e.message) || e)
+        })
+      }
+
+      actions.appendChild(cancel)
+      actions.appendChild(confirm)
+      card.appendChild(actions)
+      overlay.appendChild(card)
+      doc.body.appendChild(overlay)
+    }
+
+    /** 每轮轮询对一次账：有失败就弹，没了就收。 */
+    function syncFallback(current) {
+      try {
+        if (typeof document === 'undefined' || !document.body) return
+        var hit = offerOf(current)
+        if (!hit) { closeFallback(); return }
+        renderFallback(hit)
+      } catch (e) { report('fallback', e) }
     }
 
     /* ── 配色：只用主题变量，取不到退回中性色 ── */
@@ -115,6 +327,10 @@
         } catch (e) { nodes = null }
         var nodesRef = React.useRef(nodes)
         nodesRef.current = nodes
+        var jumpRef = React.useRef({ timer: null, settled: true, active: true })
+        var errorState = React.useState('')
+        var jumpError = errorState[0]
+        var setJumpError = errorState[1]
 
         var hoverState = React.useState(false)
         var hover = hoverState[0]
@@ -126,6 +342,21 @@
         var setTick = tickPair[1]
 
         React.useEffect(function () { return subscribe(function () { setTick(function (n) { return n + 1 }) }) }, [])
+        React.useEffect(function () {
+          var job = jumpRef.current
+          job.active = true
+          return function () {
+            job.active = false
+            job.settled = true
+            try { if (job.timer) clearTimeout(job.timer) } catch (e) { /* 忽略 */ }
+            job.timer = null
+          }
+        }, [])
+
+        // 跳锚点按钮挂在输入框浮层上，每个会话都会渲染 ⇒ 它是最可靠的"当前会话"来源。
+        // 只在继承按钮上记会漏：切到一条锚点之前的会话时那个按钮全藏起来，lastSessionId
+        // 就停在旧会话，失败弹窗会对着错的会话弹。
+        if (sessionId) lastSessionId = sessionId
 
         var root = sessionId && view && view.roots ? view.roots[sessionId] : null
         var anchorSeq = root && Number.isFinite(Number(root.anchorSeq)) ? Number(root.anchorSeq) : -1
@@ -201,23 +432,36 @@
           try { event.preventDefault(); event.stopPropagation() } catch (e) {}
           if (busy) return
           setBusy(true)
+          setJumpError('')
+          var job = jumpRef.current
+          job.settled = false
+          job.active = true
+          try { if (job.timer) clearTimeout(job.timer) } catch (e) { /* 忽略 */ }
           // 跳转期间先让扫描安静下来，落地后再补一次
           try { rowQuietUntil = Date.now() + 1500 } catch (e) {}
           try { if (typeof switchToViewTab === 'function') switchToViewTab('chat') } catch (e) {}
-          var finish = function () {
+          var finish = function (ok) {
+            if (job.settled || !job.active) return
+            job.settled = true
+            try { if (job.timer) clearTimeout(job.timer) } catch (e) { /* 忽略 */ }
+            job.timer = null
             setBusy(false)
+            if (ok === false) setJumpError('没能找到锚点；它可能已被撤回，或历史加载失败')
             try { if (typeof rowKick === 'function') rowKick() } catch (e) {}
           }
-          Promise.resolve(jumpToAnchorRow()).then(finish, function (e) { report('anchorjump:run', e); finish() })
-          setTimeout(finish, 15000)
+          Promise.resolve(jumpToAnchorRow()).then(function (ok) { finish(ok) }, function (e) {
+          report('anchorjump:run', e)
+            finish(false)
+          })
+          job.timer = setTimeout(function () { finish(false) }, 15000)
         }
 
         return React.createElement('button', {
           type: 'button',
           onClick: onClick,
           disabled: busy,
-          title: busy ? '正在跳到锚点…' : '跳到锚点',
-          'aria-label': '跳到锚点',
+          title: busy ? '正在跳到锚点…' : jumpError || '跳到锚点',
+          'aria-label': jumpError ? '跳到锚点失败' : '跳到锚点',
           'data-inherit-anchor-jump': '1',
           onMouseEnter: function () { setHover(true) },
           onMouseLeave: function () { setHover(false) },
@@ -311,7 +555,21 @@
         var working = !!(self && self.working)
         if (working && !busy) return null
 
+        // 自愈：本地以为在忙，宿主却说没在忙——那是宿主重载/重启把这一趟丢了。
+        // 等一小会儿再判（刚点下去时宿主可能还没来得及把 working 置 true），
+        // 确认不是时序问题就解锁，让按钮能再点。
+        if (busy && !working && busySince > 0 && Date.now() - busySince > 4000) {
+          busySince = 0
+          setBusy(false)
+        }
+
         var inheriting = anchoredHere || afterAnchor
+        // 分段压缩很慢（上百万字要切七八段、跑三五分钟），把"第几段"写上，
+        // 不然界面上只有一个转不停的"压缩中"，看着就像卡死了。
+        var progress = self && self.progress
+        var progressText = progress && Number.isInteger(progress.part) && Number.isInteger(progress.parts)
+          ? progress.part + '/' + progress.parts + ' 段'
+          : ''
         var tone = anchoredHere ? ANCHOR_COLOR : isTail ? TAIL_COLOR : afterAnchor ? ACTIVE_COLOR : IDLE_COLOR
         var toneBg = anchoredHere
           ? 'rgba(232,163,61,0.16)'
@@ -326,16 +584,23 @@
           if (busy) return
           setBusy(true)
           setFailure('')
+          var startedAt = Date.now()
+          busySince = startedAt
           var job = !inheritOn
-            ? post('/attach', { sessionId: sessionId, messageId: messageId })
+            ? post('/attach', { sessionId: sessionId, messageId: messageId }, 30000)
             : isTail
-              ? post('/trim', { sessionId: sessionId })
-              : post('/detach', { sessionId: sessionId })
+              ? post('/trim', { sessionId: sessionId }, 900000)
+              : post('/detach', { sessionId: sessionId }, 30000)
           job.then(function (out) {
+            busySince = 0
             setBusy(false)
             if (!out || out.ok !== true) setFailure(String((out && out.error) || '操作失败'))
             return refresh()
-          }).catch(function (e) { setBusy(false); setFailure(String((e && e.message) || e)) })
+          }).catch(function (e) {
+            busySince = 0
+            setBusy(false)
+            setFailure(String((e && e.message) || e))
+          })
         }
 
         return h('span', { style: { display: 'inline-flex', alignItems: 'center' } }, [
@@ -347,7 +612,7 @@
             'aria-pressed': inheriting,
             'aria-label': anchoredHere ? '锚点' : afterAnchor ? '继承中' : '继承',
             title: busy
-              ? '正在压缩，模型回一次大概要十几二十秒，这期间别点别的'
+              ? (progressText ? '正在压缩：' + progressText + '，别点别的' : '正在压缩，模型回一次大概要十几二十秒，这期间别点别的')
               : anchoredHere
                 ? '这里是锚点：再点一下取消继承，这条会话就不再被接管'
                 : isTail
@@ -405,7 +670,9 @@
               : [h('circle', { key: 'c', cx: 12, cy: 12, r: 7, fill: 'none', stroke: 'currentColor', strokeWidth: 2 })])),
           failure
             ? h('span', { key: 'err', style: { fontSize: 11, color: '#e06c75', marginLeft: 6 } }, failure)
-            : null,
+            : (busy && progressText
+              ? h('span', { key: 'prog', style: { fontSize: 11, color: MUTED, marginLeft: 6, whiteSpace: 'nowrap' } }, progressText)
+              : null),
         ])
       } catch (e) {
         report('render:button', e)
@@ -440,7 +707,7 @@
 
     function SettingsPage() {
       try {
-        var formState = React.useState({ triggerTokens: 600000, provider: '', model: '', prompt: '', injectPrompt: '', maxBlockChars: 4000, recentRounds: 5, recentCharsPerRound: 500 })
+        var formState = React.useState({ triggerRatio: 70, provider: '', model: '', prompt: '', injectPrompt: '', maxBlockChars: 4000, recentRounds: 5, recentCharsPerRound: 500 })
         var form = formState[0]
         var setForm = formState[1]
         var groupsState = React.useState([])
@@ -452,6 +719,12 @@
         var busyState = React.useState(false)
         var busy = busyState[0]
         var setBusy = busyState[1]
+        var tickState = React.useState(0)
+        var setTick = tickState[1]
+        var dirtyRef = React.useRef(false)
+        React.useEffect(function () {
+          return subscribe(function () { setTick(function (n) { return n + 1 }) })
+        }, [])
 
         var logState = React.useState({ text: '', path: '' })
         var logInfo = logState[0]
@@ -472,7 +745,8 @@
         React.useEffect(function () {
           var live = true
           getJson('/settings').then(function (a) {
-            if (live && a && a.settings) setForm(a.settings)
+            // 返回前已经动过输入框，就保留他的草稿，不用旧响应盖回去。
+            if (live && a && a.settings && !dirtyRef.current) setForm(a.settings)
           }).catch(function (e) {
             if (live) setStatus('读设置失败：' + String((e && e.message) || e))
           })
@@ -484,6 +758,7 @@
         }, [])
 
         var set = function (patch) {
+          dirtyRef.current = true
           setForm(function (f) {
             var next = {}
             for (var k in f) next[k] = f[k]
@@ -497,7 +772,7 @@
           setBusy(true)
           setStatus('')
           post('/settings', {
-            triggerTokens: Number(form.triggerTokens),
+            triggerRatio: Number(form.triggerRatio),
             provider: form.provider || '',
             model: form.model || '',
             prompt: form.prompt || '',
@@ -505,9 +780,10 @@
             maxBlockChars: Number(form.maxBlockChars),
             recentRounds: Number(form.recentRounds),
             recentCharsPerRound: Number(form.recentCharsPerRound),
-          }).then(function (out) {
+          }, 30000).then(function (out) {
             setBusy(false)
             if (out && out.ok) {
+              dirtyRef.current = false
               setForm(out.settings)
               setStatus('已保存')
               refresh()
@@ -543,6 +819,29 @@
           return h('option', { key: m.id, value: m.id }, m.name || m.id)
         })))
 
+        // 当前会话的实际用量：和输入框下面的百分比同一份数据，设置页不用再猜差多远。
+        var usageRoots = view && view.roots ? view.roots : {}
+        var usage = lastSessionId ? usageRoots[lastSessionId] : null
+        if (!usage) {
+          var usageIds = Object.keys(usageRoots)
+          for (var ui = 0; ui < usageIds.length; ui += 1) {
+            var candidate = usageRoots[usageIds[ui]]
+            if (candidate && typeof candidate.used === 'number') { usage = candidate; break }
+          }
+        }
+        var formatTokens = function (value) {
+          if (typeof value !== 'number' || !isFinite(value)) return '未知'
+          if (value >= 10000) {
+            var wan = value / 10000
+            var text = (wan >= 10 ? wan.toFixed(1) : wan.toFixed(2)).replace(/0+$/, '').replace(/\.$/, '')
+            return text + ' 万'
+          }
+          return String(Math.round(value))
+        }
+        var usageText = usage && typeof usage.used === 'number' && typeof usage.window === 'number'
+          ? formatTokens(usage.used) + ' / ' + formatTokens(usage.window) + '（' + String(usage.percent == null ? '?' : usage.percent) + '%）· ' + (typeof usage.line === 'number' ? formatTokens(usage.line) + ' 触发' : '触发线未知')
+          : '当前会话还没上报窗口或用量'
+
         // 日志面板：最新的排最上面（文件本身是追加写，越往后越新）
         var logLines = String(logInfo.text || '').split('\n').filter(function (line) { return line.trim() !== '' })
         var logText = logLines.slice().reverse().join('\n')
@@ -555,18 +854,40 @@
             '压缩用的模型。留空就跟随当前会话正在用的那个。',
             h('div', { style: { display: 'flex', gap: 8 } }, [providerSelect, modelSelect])
           )),
-          h('div', { key: 'line' }, Row(
-            '上下文上限（token）',
-            '到这个量就触发压缩。这个数就是实际判断用的那个值，改完保存立刻生效。',
-            h('input', {
-              type: 'number',
-              step: 1000,
-              min: 1000,
-              value: form.triggerTokens == null ? '' : form.triggerTokens,
-              onChange: function (e) { set({ triggerTokens: e.target.value === '' ? '' : Number(e.target.value) }) },
-              style: fieldStyle,
-            })
+          h('div', { key: 'trigger' }, Row(
+            '触发线（占上下文窗口的百分比）',
+            '跟着当前模型的上下文窗口走：输入框下面那个百分比到这儿就压。换模型不用改数字。',
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } }, [
+              h('input', {
+                key: 'ratio',
+                type: 'number',
+                step: 1,
+                min: 10,
+                max: 95,
+                value: form.triggerRatio == null ? '' : form.triggerRatio,
+                onChange: function (e) { set({ triggerRatio: e.target.value === '' ? '' : Number(e.target.value) }) },
+                style: Object.assign({}, fieldStyle, { width: 130 }),
+              }),
+              h('span', { key: 'unit', style: hintStyle }, '% 窗口'),
+            ])
           )),
+          h('div', {
+            key: 'usage',
+            style: { display: 'flex', flexDirection: 'column', gap: 6 },
+          }, [
+            h('div', { key: 'l', style: labelStyle }, '当前上下文'),
+            h('div', {
+              key: 'box',
+              style: {
+                padding: '9px 12px',
+                borderRadius: 10,
+                background: 'var(--dsw-alias-bg-elevated, rgba(127,127,127,0.10))',
+                fontSize: 13,
+                lineHeight: '20px',
+              },
+            }, usageText),
+            h('div', { key: 'h', style: hintStyle }, '用量 / 窗口，以及按上面百分比算出的实际触发位置。'),
+          ]),
           h('div', { key: 'prompt' }, Row(
             '压缩提示词',
             '建议保住称呼、语气、偏好、已经定下的事实和没做完的事。留空默认使用提示词。',
@@ -797,6 +1118,15 @@
         // 之前是"每行回头翻四百个兄弟"，行数一多就是 O(行×兄弟)，跳转后上千行直接把主线程压死。
         var lastRun = 0
         var raf = 0
+        var pendingTimers = new Set()
+        var later = function (fn, ms) {
+          var id = setTimeout(function () {
+            pendingTimers.delete(id)
+            fn()
+          }, ms)
+          pendingTimers.add(id)
+          return id
+        }
         var scan = function () {
           raf = 0
           lastRun = Date.now()
@@ -857,7 +1187,7 @@
           if (raf) return
           var now = Date.now()
           if (now < rowQuietUntil) {
-            raf = setTimeout(function () { raf = 0; schedule() }, rowQuietUntil - now)
+            raf = later(function () { raf = 0; schedule() }, rowQuietUntil - now)
             return
           }
           var wait = Math.max(0, 300 - (now - lastRun))
@@ -868,10 +1198,10 @@
                 return
               }
             } catch (e) { /* 兜底 */ }
-            setTimeout(scan, 30)
+            later(scan, 30)
             return
           }
-          raf = setTimeout(function () { raf = 0; if (dirty) scan() }, wait)
+          raf = later(function () { raf = 0; if (dirty) scan() }, wait)
         }
 
         var observer = null
@@ -888,12 +1218,18 @@
 
         rowKick = schedule
         scan()
-        for (var d = 0; d < 3; d += 1) setTimeout(scan, 200 * (d + 1))
+        for (var d = 0; d < 3; d += 1) later(scan, 200 * (d + 1))
 
         return function () {
           try { if (observer) observer.disconnect() } catch (e) {}
           try { if (raf) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf); clearTimeout(raf) } } catch (e) {}
+          try { pendingTimers.forEach(function (id) { clearTimeout(id) }); pendingTimers.clear() } catch (e) {}
+          try { rowKick = null } catch (e) {}
           try { document.removeEventListener('scroll', onScroll, true) } catch (e) {}
+          try {
+            var rows = document.querySelectorAll('[data-inherit-hide-row="1"]')
+            for (var i = 0; i < rows.length; i += 1) delete rows[i].dataset.inheritHideRow
+          } catch (e) {}
           try {
             var styleEl = typeof document.getElementById === 'function' ? document.getElementById(ROW_HIDE_ID) : null
             if (styleEl) styleEl.remove()
@@ -919,12 +1255,14 @@
 
     /* ═══ 挂载：等 retrace 自己的 apply 跑完，再往槽里塞我们的两件东西 ═══ */
     function mountInherit(ctx) {
+      disposed = false
       try { anchorJumpCtx = ctx } catch (e) { /* 忽略 */ }
 
       try { disableUpstreamOptions() } catch (e) { report('options:mount', e) }
 
       try {
-        var disposeRows = initEmptyTailHiding()
+        if (typeof ctx.effect === 'function') ctx.effect(function () { return initEmptyTailHiding() })
+        else initEmptyTailHiding()
       } catch (e) { report('row:mount', e) }
 
       try {
@@ -948,7 +1286,15 @@
           ctx.effect(function () {
             startPoll()
             return function () {
+              disposed = true
+              pollSeq += 1
+              try { if (pollController) { pollController.abort(); pollController = null } } catch (e) { /* 忽略 */ }
               try { if (timer) { clearInterval(timer); timer = null } } catch (e) { /* 忽略 */ }
+              closeFallback()
+              try {
+                var css = document.querySelector('style[data-plugin-css="' + FALLBACK_CSS_ID + '"]')
+                if (css) css.remove()
+              } catch (e) { /* 忽略 */ }
             }
           })
         }

@@ -15,9 +15,19 @@ import vm from 'node:vm'
 
 const file = fileURLToPath(new URL('./lib/client.bundle.js', import.meta.url))
 const code = readFileSync(file, 'utf8')
+const hostCode = readFileSync(fileURLToPath(new URL('./lib/inherit.js', import.meta.url)), 'utf8')
+const hostBuild = hostCode.match(/const BUILD = '(inherit-\d+)'/)?.[1]
+if (!hostBuild) throw new Error('宿主构建号读不到')
+if (!code.includes(`var BUILD = '${hostBuild}'`)) throw new Error('客户端与宿主构建号不一致')
 
 if (!code.includes('dsh-inherit-compression: 继承功能')) throw new Error('注入代码没进 bundle')
 if (!code.includes('var originalApply = apply')) throw new Error('apply 包装没进 bundle')
+if (!code.includes('ctx.effect(function () { return initEmptyTailHiding() })')) throw new Error('DOM 观察器没有接入卸载清理')
+if (!code.includes('disposed || seq !== pollSeq || focus !== lastSessionId')) throw new Error('轮询缺少旧响应拦截')
+if (code.includes('watchCompressHint(')) throw new Error('已删除的压缩提示函数还在被调用')
+if (!code.includes('function installDesktopGate({win,doc,store,page=pageEnvironment,enabled=gateEnabled,report=reportGateEvent,timers={}}={}){return()=>{};')) {
+  throw new Error('第二套桌面关闭守卫没有钉死')
+}
 
 let captured = null
 const fakeReact = {
@@ -34,6 +44,7 @@ const fakeReact = {
   createContext: () => ({ Provider: () => null, Consumer: () => null }),
 }
 const reports = []
+const fetchedUrls = []
 const sandbox = {
   window: {
     __ModuleLoader__: { load: (reg) => { captured = reg } },
@@ -51,6 +62,7 @@ const sandbox = {
   setInterval: () => 0,
   clearInterval() {},
   fetch: (url, opts) => {
+    fetchedUrls.push(String(url))
     if (String(url).includes('/clienterror') && opts && opts.body) {
       try { reports.push(JSON.parse(String(opts.body))) } catch { /* 忽略 */ }
     }
@@ -100,6 +112,8 @@ console.log('ok  inject =', JSON.stringify(mod.inject))
 
 // ── 真的跑一次 apply：假 ctx 把槽全挂一遍 ──────────────────────────
 const mountLog = []
+const registered = new Map()
+const effectDisposers = []
 function fakeCtx() {
   const ctx = {
     get: (name) => {
@@ -110,12 +124,21 @@ function fakeCtx() {
       return undefined
     },
     on: () => () => {},
-    effect: (fn) => { const d = fn(); return () => { if (typeof d === 'function') d() } },
+    effect: (fn) => {
+      const d = fn()
+      if (typeof d === 'function') effectDisposers.push(d)
+      return () => { if (typeof d === 'function') d() }
+    },
     inject: (names, cb) => { try { cb(ctx) } catch { /* 忽略 */ } },
     locale: { register: () => () => {}, bind: () => (key) => key },
     slots: {
       inject: (seat, fn) => { mountLog.push('inject:' + seat); return fn() },
-      register: (spec) => { mountLog.push('register:' + spec.name + '#' + (spec.id || spec.key || '?')); return () => {} },
+      register: (spec, Component) => {
+        const key = spec.name + '#' + (spec.id || spec.key || '?')
+        mountLog.push('register:' + key)
+        registered.set(key, Component ?? spec.Component ?? spec.component)
+        return () => {}
+      },
     },
   }
   return ctx
@@ -132,5 +155,37 @@ const bad = reports.filter((r) => !/^(mount-ok|apply-ok)/.test(String(r.phase ||
 if (bad.length > 0) {
   throw new Error(`apply 期间有失败上报：${JSON.stringify(bad.slice(0, 3))}`)
 }
+const mounted = reports.find((r) => String(r.phase || '').startsWith('mount-ok'))
+if (!mounted || mounted.phase !== `mount-ok ${hostBuild}`) throw new Error(`客户端挂载构建号不对：${mounted?.phase ?? '没有上报'}`)
+await new Promise((resolve) => setTimeout(resolve, 20))
+if (fetchedUrls.some((url) => url.includes('runningState'))) {
+  throw new Error(`关闭守卫仍在请求 runningState：${fetchedUrls.filter((url) => url.includes('runningState')).join(',')}`)
+}
+console.log('ok  构建号一致：', hostBuild)
+console.log('ok  关闭守卫：没有 runningState 请求')
+
+// 真把两个自绘组件跑一遍：组件体里如果有语法或运行时错，apply 不炸但界面会空白。
+const settings = registered.get('settings.section#inherit-compression')
+const inheritButton = registered.get('conversation.chat.assistant-actions#inherit-compression')
+const anchorJump = registered.get('conversation.input.overlay#inherit-anchor-jump')
+for (const [label, Component, props] of [
+  ['设置页', settings, {}],
+  ['继承按钮', inheritButton, { sessionId: 's1', messageId: 'm1' }],
+  ['跳锚点按钮', anchorJump, { sessionId: 's1' }],
+]) {
+  if (typeof Component !== 'function') throw new Error(`${label}没注册成组件`)
+  try {
+    Component(props)
+  } catch (error) {
+    throw new Error(`${label}渲染抛错：${error && error.message}`)
+  }
+}
+const renderFailures = reports.filter((r) => /^render/.test(String(r.phase || '')))
+if (renderFailures.length > 0) throw new Error(`组件渲染有失败上报：${JSON.stringify(renderFailures.slice(0, 3))}`)
+console.log('ok  组件渲染：设置页 / 继承按钮 / 跳锚点按钮 都不抛错')
+for (const dispose of effectDisposers) {
+  try { dispose() } catch (error) { throw new Error(`卸载清理抛错：${error && error.message}`) }
+}
+console.log(`ok  卸载清理：${effectDisposers.length} 个 effect 都能完整收尾`)
 console.log('ok  apply 挂载：', mountLog.join(' → '))
 process.exit(0)

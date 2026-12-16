@@ -68,7 +68,9 @@ DSH 0.2.3 起有两处变化会影响注入：`agent/pre-step` 的入参里不�
 - 空壳收尾行（「已完成，用时 N 秒」「已重试模型请求」）在这一轮内容全被撤走时隐藏
 - HTTP 路由补上请求准入：注册时声明 `auth` 策略（同机同源才放行），handler 里再判一次
   loopback 与同源，旧版 DSH 上退回调用官方的 `requestRejection`；其他网页发来的请求一律 403
-- 当前构建号 `inherit-71`，日志里 `MOUNT build=` 那一行可核对
+- inherit-83：中断流不再接收半截摘要；热重载继承在途闸门；整段替换失败不产生双份记忆；标题清理只认旧编号；客户端轮询与卸载收尾补齐；启动瘦身保留完整工具 Schema
+- inherit-84：适配 DSH 0.3.0-rc.2——补本地 `@deepseek-ai/dsh-session` 依赖，`foldSurface` 改为内置镜像折叠，更新 `engines.dsh` 兼容声明，并重试 HMR 事务冲突
+- 当前构建号 `inherit-84`，日志里 `MOUNT build=` 那一行可核对
 
 ## 开发
 
@@ -81,6 +83,9 @@ node scrub-upstream-name.mjs    # 需要时：把残留的旧标识再扫一遍
 ```
 
 宿主改动（`lib/*.js` 里跑在 Node 的那部分）需重启桌面端；只动客户端则刷新页面即可。
+
+DSH 0.3 的运行时依赖不在 git 里：`node_modules/@deepseek-ai/` 需要从 DSH 安装包抽出，
+`node_modules/dsh-log-contract/lib/` 需要打上 `compat/dsh-log-contract/` 的 0.3 补丁，详见 [`compat/README.md`](./compat/README.md)。
 
 ## 许可
 

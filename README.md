@@ -70,7 +70,8 @@ DSH 0.2.3 起有两处变化会影响注入：`agent/pre-step` 的入参里不�
   loopback 与同源，旧版 DSH 上退回调用官方的 `requestRejection`；其他网页发来的请求一律 403
 - inherit-83：中断流不再接收半截摘要；热重载继承在途闸门；整段替换失败不产生双份记忆；标题清理只认旧编号；客户端轮询与卸载收尾补齐；启动瘦身保留完整工具 Schema
 - inherit-84：适配 DSH 0.3.0-rc.2——补本地 `@deepseek-ai/dsh-session` 依赖，`foldSurface` 改为内置镜像折叠，更新 `engines.dsh` 兼容声明，并重试 HMR 事务冲突
-- 当前构建号 `inherit-84`，日志里 `MOUNT build=` 那一行可核对
+- inherit-85：适配 DSH 0.4.0-rc.1——不再声明 DSH 版本兼容范围（移除 `engines.dsh`、`dsh.compatibility.dsh` 和 `@deepseek-ai/dsh-*` peer 范围），本地 `dsh-session`/`dsh-brand`/`dsh-util-values` 升到 0.4.0-rc.1（补上 `environment/change` 事件）
+- 当前构建号 `inherit-85`，日志里 `MOUNT build=` 那一行可核对
 
 ## 开发
 
@@ -84,8 +85,8 @@ node scrub-upstream-name.mjs    # 需要时：把残留的旧标识再扫一遍
 
 宿主改动（`lib/*.js` 里跑在 Node 的那部分）需重启桌面端；只动客户端则刷新页面即可。
 
-DSH 0.3 的运行时依赖不在 git 里：`node_modules/@deepseek-ai/` 需要从 DSH 安装包抽出，
-`node_modules/dsh-log-contract/lib/` 需要打上 `compat/dsh-log-contract/` 的 0.3 补丁，详见 [`compat/README.md`](./compat/README.md)。
+DSH 0.4 的运行时依赖不在 git 里：`node_modules/@deepseek-ai/` 需要从 DSH 安装包抽出，
+`node_modules/dsh-log-contract/lib/` 需要打上 `compat/dsh-log-contract/` 的补丁，详见 [`compat/README.md`](./compat/README.md)。
 
 ## 许可
 

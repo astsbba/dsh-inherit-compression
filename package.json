@@ -58,7 +58,6 @@
       "platform": "web"
     },
     "compatibility": {
-      "dsh": ">=0.3.0-rc.2 <0.4.0",
       "node": ">=20.0.0",
       "modes": [
         "desktop",
@@ -67,13 +66,6 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.0",
-    "@deepseek-ai/dsh-client-locale": ">=0.3.0-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-client-ui-conversation": ">=0.3.0-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-client-ui-slots": ">=0.3.0-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-session": ">=0.3.0-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-storage-domain": ">=0.3.0-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-token-meter": ">=0.3.0-rc.2 <0.4.0",
     "react": "^18.2.0 || ^19.0.0"
   },
   "dependencies": {
@@ -81,7 +73,6 @@
     "zod": "^4.4.3"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.2",
     "node": ">=20.0.0"
   },
   "repository": {

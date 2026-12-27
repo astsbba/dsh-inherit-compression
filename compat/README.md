@@ -1,6 +1,6 @@
-# DSH 0.3 兼容补丁
+# DSH 0.3 / 0.4 兼容补丁
 
-`node_modules` 不入库。在 DSH 0.3.0-rc.2 上，插件运行时需要：
+`node_modules` 不入库。在 DSH 0.4.0-rc.1 上，插件运行时需要：
 
 1. 从 DSH 的 `resources/app.asar` 里抽出 `@deepseek-ai/dsh-session` 及其依赖闭包
    （本机共 13 个包：`dsh-session`、`dsh-llm`、`dsh-brand`、`dsh-util-values`、
@@ -8,6 +8,8 @@
    `cordis-plugin-loader`、`cordis-plugin-include`、`cosmokit`、`schemastery`），
    放到插件自己的 `node_modules/@deepseek-ai/`，
    因为升级后 profile 默认不再给插件解析这些 peer。
+   当前已把插件直接依赖的 `dsh-session`、`dsh-brand`、`dsh-util-values` 升到 0.4.0-rc.1
+   （`dsh-session` 的已知事件表新增 `environment/change`），其余闭包包保持原抽取版本。
 
 2. 用本目录 `dsh-log-contract/lib/` 下的三个文件覆盖
    `node_modules/dsh-log-contract/lib/` 的同名文件：
